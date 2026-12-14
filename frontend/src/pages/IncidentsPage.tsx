@@ -17,8 +17,13 @@ import {
 } from '../data/districts';
 import { LocationPickerMap, SelectedLocationValue } from '../components/LocationPickerMap';
 import { MediaUploadControl } from '../components/MediaUploadControl';
+import { OfflineReportsPanel } from '../components/OfflineReportsPanel';
 import { WorkspaceShell } from '../components/WorkspaceShell';
 import { lifegridFlaskApi } from '../services/lifegridApi';
+import {
+  isNetworkConnectivityError,
+  OfflineIncidentPayload,
+} from '../services/offlineIncidentQueue';
 import {
   AlertBanner,
   ResilientImage,
@@ -48,6 +53,18 @@ export const IncidentsPage: React.FC = () => {
     updateIncidentStatus,
     refreshWorkspaceData,
     navigate,
+    isOnline,
+    offlineReports,
+    recentSyncedReports,
+    pendingOfflineCount,
+    isSyncingOfflineReports,
+    offlineSyncNotice,
+    clearOfflineSyncNotice,
+    dismissSyncedOfflineReport,
+    clearSyncedOfflineReports,
+    queueOfflineIncident,
+    syncOfflineReports,
+    retryOfflineIncident,
   } = useApp();
 
   const [statusFilter, setStatusFilter] = useState<'all' | IncidentStatus>('all');
@@ -259,35 +276,7 @@ export const IncidentsPage: React.FC = () => {
       return;
     }
 
-    setSubmitting(true);
-    try {
-      const created = await createIncident({
-        title: title.trim(),
-        description: description.trim(),
-        category,
-        severity,
-        country: countryName.trim() || 'India',
-        state: stateName.trim() || undefined,
-        district: district.trim(),
-        cityOrTown: cityOrTown.trim() || undefined,
-        ward: ward.trim() || 'Locality not specified',
-        postcode: postcode.trim() || undefined,
-        address: address.trim(),
-        detectedAddress: detectedAddress.trim() || undefined,
-        latitude: locationValue.latitude ?? undefined,
-        longitude: locationValue.longitude ?? undefined,
-        gpsLatitude: locationValue.gpsLatitude ?? undefined,
-        gpsLongitude: locationValue.gpsLongitude ?? undefined,
-        locationAccuracyMeters: locationValue.accuracyMeters ?? undefined,
-        locationSource: locationValue.source,
-        locationCapturedAt: locationValue.capturedAt ?? undefined,
-        reportedBy: user?.fullName || 'Citizen Reporter',
-        reporterPhone: user?.phone || '+91 98450 00000',
-        affectedPeople: Math.max(1, Number(affectedPeople) || 1),
-        imageUrl: attachedPhotoPreview,
-        imageAssetId: attachedAssetId,
-        isSensitiveMedia: attachedSensitive,
-      });
+    const resetCreateForm = () => {
       setTitle('');
       setDescription('');
       setCityOrTown('');
@@ -310,10 +299,70 @@ export const IncidentsPage: React.FC = () => {
       setAttachedAssetId(undefined);
       setAttachedSensitive(false);
       setShowCreateForm(false);
+    };
+
+    const payload: OfflineIncidentPayload = {
+      title: title.trim(),
+      description: description.trim(),
+      category,
+      severity,
+      country: countryName.trim() || 'India',
+      state: stateName.trim() || undefined,
+      district: district.trim(),
+      cityOrTown: cityOrTown.trim() || undefined,
+      ward: ward.trim() || 'Locality not specified',
+      postcode: postcode.trim() || undefined,
+      address: address.trim(),
+      detectedAddress: detectedAddress.trim() || undefined,
+      latitude: locationValue.latitude ?? undefined,
+      longitude: locationValue.longitude ?? undefined,
+      gpsLatitude: locationValue.gpsLatitude ?? undefined,
+      gpsLongitude: locationValue.gpsLongitude ?? undefined,
+      locationAccuracyMeters: locationValue.accuracyMeters ?? undefined,
+      locationSource: locationValue.source,
+      locationCapturedAt: locationValue.capturedAt ?? undefined,
+      reportedBy: user?.fullName || 'Citizen Reporter',
+      reporterPhone: user?.phone || '+91 98450 00000',
+      affectedPeople: Math.max(1, Number(affectedPeople) || 1),
+      imageUrl: attachedPhotoPreview,
+      imageAssetId: attachedAssetId,
+      isSensitiveMedia: attachedSensitive,
+    };
+
+    setSubmitting(true);
+    try {
+      if (!isOnline) {
+        const savedOffline = await queueOfflineIncident(payload);
+        resetCreateForm();
+        setActionNotice(
+          `Saved offline (${savedOffline.localId}): No internet connection detected. Your emergency report is safely stored in IndexedDB and will sync automatically when connectivity returns.`
+        );
+        return;
+      }
+
+      const created = await createIncident(payload);
+      resetCreateForm();
       setActionNotice(
         `Submitted incident ${created.referenceCode}. Email and coordinator notifications triggered.`
       );
     } catch (err) {
+      if (apiConfig.mode === 'live_flask' && isNetworkConnectivityError(err)) {
+        try {
+          const savedOffline = await queueOfflineIncident(payload);
+          resetCreateForm();
+          setActionNotice(
+            `Connection unavailable — report saved offline (${savedOffline.localId}) in IndexedDB and queued for automatic synchronization.`
+          );
+          return;
+        } catch (queueErr) {
+          setFormError(
+            queueErr instanceof Error
+              ? queueErr.message
+              : 'Failed to save incident report offline.'
+          );
+          return;
+        }
+      }
       setFormError(
         err instanceof Error ? err.message : 'Failed to submit incident report.'
       );
@@ -407,6 +456,28 @@ export const IncidentsPage: React.FC = () => {
             onDismiss={() => setActionNotice(null)}
           />
         )}
+        {offlineSyncNotice && (
+          <AlertBanner
+            tone="success"
+            message={offlineSyncNotice}
+            onDismiss={clearOfflineSyncNotice}
+          />
+        )}
+
+        {/* Offline Emergency Reports Dashboard (always visible near top of Incidents & Tracking) */}
+        <OfflineReportsPanel
+          isOnline={isOnline}
+          offlineReports={offlineReports}
+          recentSyncedReports={recentSyncedReports}
+          pendingCount={pendingOfflineCount}
+          isSyncing={isSyncingOfflineReports}
+          onSyncAll={() => void syncOfflineReports()}
+          onRetryOne={(localId) => void retryOfflineIncident(localId)}
+          onDismissSynced={dismissSyncedOfflineReport}
+          onClearSynced={clearSyncedOfflineReports}
+          onViewSyncedIncident={(incidentId) => setSelectedIncidentId(incidentId)}
+        />
+
         {showCreateForm && (
           <section className="bg-white border border-slate-200 rounded-xl p-6">
             <div className="flex items-center justify-between pb-4 border-b border-slate-200">
@@ -427,6 +498,15 @@ export const IncidentsPage: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {!isOnline && (
+              <div className="mt-4">
+                <AlertBanner
+                  tone="warning"
+                  message="Device is currently offline. Submitting this form will save the report locally in IndexedDB and sync automatically once internet returns."
+                />
+              </div>
+            )}
 
             {formError && (
               <p role="alert" className="mt-4 text-xs text-red-700 font-medium bg-red-50 border border-red-200 rounded-lg px-3 py-2">
@@ -724,7 +804,11 @@ export const IncidentsPage: React.FC = () => {
                     disabled={submitting}
                     className="px-4 py-2 text-xs font-semibold bg-navy-900 text-white rounded-lg hover:bg-navy-800 disabled:opacity-60"
                   >
-                    {submitting ? 'Submitting...' : 'Submit Report'}
+                    {submitting
+                      ? 'Saving...'
+                      : isOnline
+                      ? 'Submit Report'
+                      : 'Save Report Offline'}
                   </button>
                 </div>
               </div>

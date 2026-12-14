@@ -1,4 +1,11 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { DISTRICT_COORDS } from '../data/districts';
 import {
   DEMO_INCIDENTS,
@@ -16,6 +23,12 @@ import {
   saveApiConfig,
   setStoredAuthToken,
 } from '../services/lifegridApi';
+import {
+  createOfflineSyncCoordinator,
+  isNetworkConnectivityError,
+  OfflineIncidentPayload,
+  OfflineQueuedIncident,
+} from '../services/offlineIncidentQueue';
 import {
   ApiConfig,
   ApiHealthStatus,
@@ -176,6 +189,20 @@ interface AppContextValue {
   ) => Promise<ResourceRequest>;
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
+
+  // Offline Emergency Reporting
+  isOnline: boolean;
+  offlineReports: OfflineQueuedIncident[];
+  recentSyncedReports: OfflineQueuedIncident[];
+  pendingOfflineCount: number;
+  isSyncingOfflineReports: boolean;
+  offlineSyncNotice: string | null;
+  clearOfflineSyncNotice: () => void;
+  dismissSyncedOfflineReport: (localId: string) => void;
+  clearSyncedOfflineReports: () => void;
+  queueOfflineIncident: (payload: OfflineIncidentPayload) => Promise<OfflineQueuedIncident>;
+  syncOfflineReports: () => Promise<void>;
+  retryOfflineIncident: (localId: string) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -212,6 +239,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getStoredApiConfig().mode === 'demo' ? DEMO_INCIDENTS[0]?.id ?? null : null
   );
   const [incidentDraft, setIncidentDraft] = useState<IncidentFormDraft | null>(null);
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
+  const [offlineReports, setOfflineReports] = useState<OfflineQueuedIncident[]>([]);
+  const [recentSyncedReports, setRecentSyncedReports] = useState<OfflineQueuedIncident[]>([]);
+  const [isSyncingOfflineReports, setIsSyncingOfflineReports] = useState(false);
+  const [offlineSyncNotice, setOfflineSyncNotice] = useState<string | null>(null);
 
   const navigate = useCallback((nextPage: AppPage) => {
     setPage(nextPage);
@@ -280,11 +315,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsLoadingData(false);
       return;
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setIsLoadingData(false);
+      return;
+    }
 
     setIsLoadingData(true);
     setDataError(null);
     try {
-      const [incData, volData, hubData, gapData, notifData, reqData] = await Promise.all([
+      const [incRes, volRes, hubRes, gapRes, notifRes, reqRes] = await Promise.allSettled([
         lifegridFlaskApi.incidents.list(apiConfig),
         lifegridFlaskApi.volunteers.list(apiConfig),
         lifegridFlaskApi.resources.listHubs(apiConfig),
@@ -292,34 +331,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         lifegridFlaskApi.notifications.list(apiConfig),
         lifegridFlaskApi.resources.listRequests(apiConfig),
       ]);
-      setIncidents(incData);
-      setVolunteers(volData);
-      setSupplyHubs(hubData);
-      setReliefGaps(gapData);
-      setNotifications(notifData);
-      setResourceRequests(reqData);
-      setSelectedIncidentId((prev) => {
-        if (prev && incData.some((i) => i.id === prev)) return prev;
-        return incData[0]?.id ?? null;
-      });
-    } catch (err) {
-      if (err instanceof FlaskApiError && err.status === 401) {
+
+      const settledResults = [incRes, volRes, hubRes, gapRes, notifRes, reqRes];
+      const unauthorized = settledResults.find(
+        (res): res is PromiseRejectedResult =>
+          res.status === 'rejected' &&
+          res.reason instanceof FlaskApiError &&
+          res.reason.status === 401
+      );
+      if (unauthorized) {
         setStoredAuthToken(null);
         setUser(null);
         setDataError('Your session has expired. Please sign in again.');
-      } else {
+        setIncidents([]);
+        setVolunteers([]);
+        setSupplyHubs([]);
+        setReliefGaps([]);
+        setNotifications([]);
+        setResourceRequests([]);
+        return;
+      }
+
+      if (incRes.status === 'fulfilled') {
+        const incData = incRes.value;
+        setIncidents(incData);
+        setSelectedIncidentId((prev) => {
+          if (prev && incData.some((i) => i.id === prev)) return prev;
+          return incData[0]?.id ?? null;
+        });
+      } else if (!isNetworkConnectivityError(incRes.reason) || navigator.onLine !== false) {
+        const msg =
+          incRes.reason instanceof Error
+            ? incRes.reason.message
+            : 'Failed to load incidents from Flask REST API.';
+        setDataError(msg);
+      }
+
+      if (volRes.status === 'fulfilled') setVolunteers(volRes.value);
+      if (hubRes.status === 'fulfilled') setSupplyHubs(hubRes.value);
+      if (gapRes.status === 'fulfilled') setReliefGaps(gapRes.value);
+      if (notifRes.status === 'fulfilled') setNotifications(notifRes.value);
+      if (reqRes.status === 'fulfilled') setResourceRequests(reqRes.value);
+    } catch (err) {
+      if (!isNetworkConnectivityError(err) || navigator.onLine !== false) {
         const msg =
           err instanceof Error
             ? err.message
             : 'Failed to load workspace records from Flask REST API.';
         setDataError(msg);
       }
-      setIncidents([]);
-      setVolunteers([]);
-      setSupplyHubs([]);
-      setReliefGaps([]);
-      setNotifications([]);
-      setResourceRequests([]);
     } finally {
       setIsLoadingData(false);
     }
@@ -400,17 +460,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loginViaFlask = useCallback(
     async (email: string, password: string) => {
-      if (apiConfig.mode === 'demo') {
-        const inferredRole: UserRole = email.includes('admin')
-          ? 'admin'
-          : email.includes('vol')
-          ? 'volunteer'
-          : 'citizen';
-        loginWithDemoRole(inferredRole);
-        return;
+      const liveConfig: ApiConfig =
+        apiConfig.mode === 'live_flask'
+          ? apiConfig
+          : { ...apiConfig, mode: 'live_flask' };
+      const res = await lifegridFlaskApi.auth.login(liveConfig, { email, password });
+
+      if (apiConfig.mode !== 'live_flask') {
+        saveApiConfig(liveConfig);
+        setApiConfig(liveConfig);
+        setIncidents([]);
+        setVolunteers([]);
+        setSupplyHubs([]);
+        setReliefGaps([]);
+        setNotifications([]);
+        setResourceRequests([]);
+        setSelectedIncidentId(null);
+        setDataError(null);
       }
 
-      const res = await lifegridFlaskApi.auth.login(apiConfig, { email, password });
       setStoredAuthToken(res.access_token);
       setUser(res.user);
       const defaultPage: Record<UserRole, AppPage> = {
@@ -420,7 +488,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
       navigate(defaultPage[res.user.role]);
     },
-    [apiConfig, loginWithDemoRole, navigate]
+    [apiConfig, navigate]
   );
 
   const registerViaFlask = useCallback(
@@ -434,28 +502,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       state?: string;
       preferredLanguage: 'en' | 'kn' | 'bilingual';
     }) => {
-      if (apiConfig.mode === 'demo') {
-        setUser({
-          id: `demo-usr-${Date.now()}`,
-          fullName: payload.fullName,
-          email: payload.email,
-          phone: payload.phone,
-          role: payload.role,
-          district: payload.district,
-          state: payload.state || 'Karnataka',
-          preferredLanguage: payload.preferredLanguage,
-          isDemoUser: true,
-        });
-        const defaultPage: Record<UserRole, AppPage> = {
-          citizen: 'citizen',
-          volunteer: 'volunteer',
-          admin: 'admin',
-        };
-        navigate(defaultPage[payload.role]);
-        return;
+      const liveConfig: ApiConfig =
+        apiConfig.mode === 'live_flask'
+          ? apiConfig
+          : { ...apiConfig, mode: 'live_flask' };
+      const res = await lifegridFlaskApi.auth.register(liveConfig, payload);
+
+      if (apiConfig.mode !== 'live_flask') {
+        saveApiConfig(liveConfig);
+        setApiConfig(liveConfig);
+        setIncidents([]);
+        setVolunteers([]);
+        setSupplyHubs([]);
+        setReliefGaps([]);
+        setNotifications([]);
+        setResourceRequests([]);
+        setSelectedIncidentId(null);
+        setDataError(null);
       }
 
-      const res = await lifegridFlaskApi.auth.register(apiConfig, payload);
       setStoredAuthToken(res.access_token);
       setUser(res.user);
       const defaultPage: Record<UserRole, AppPage> = {
@@ -528,7 +593,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) => {
       if (apiConfig.mode === 'live_flask') {
         const created = await lifegridFlaskApi.incidents.create(apiConfig, payload);
-        setIncidents((prev) => [created, ...prev]);
+        setIncidents((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
         setSelectedIncidentId(created.id);
         return created;
       }
@@ -912,6 +977,150 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }, [apiConfig]);
 
+  const createIncidentRef = useRef(createIncident);
+  createIncidentRef.current = createIncident;
+
+  const apiModeRef = useRef(apiConfig.mode);
+  apiModeRef.current = apiConfig.mode;
+
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  const offlineCoordinatorRef = useRef<ReturnType<typeof createOfflineSyncCoordinator> | null>(
+    null
+  );
+  if (!offlineCoordinatorRef.current) {
+    offlineCoordinatorRef.current = createOfflineSyncCoordinator({
+      submitIncident: async (payload) => {
+        if (
+          apiModeRef.current !== 'live_flask' ||
+          !getStoredAuthToken() ||
+          !userRef.current ||
+          userRef.current.isDemoUser
+        ) {
+          throw new Error(
+            'Sign in with a live Flask account to synchronize offline reports to the server database.'
+          );
+        }
+        return createIncidentRef.current(payload);
+      },
+      isOnline: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+      onQueueChange: (items) => {
+        setOfflineReports(items.filter((item) => item.syncStatus !== 'synced'));
+        setRecentSyncedReports(items.filter((item) => item.syncStatus === 'synced'));
+      },
+    });
+  }
+
+  const syncOfflineReports = useCallback(async () => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+    setIsSyncingOfflineReports(true);
+    try {
+      const result = await coordinator.syncPendingReports();
+      if (!result.skippedOffline && !result.alreadySyncing && result.synced.length > 0) {
+        const count = result.synced.length;
+        const refs = result.synced
+          .map((item) => item.syncedReferenceCode)
+          .filter(Boolean)
+          .join(', ');
+        setOfflineSyncNotice(
+          `Successfully synchronized ${count} offline emergency report${count > 1 ? 's' : ''}${
+            refs ? ` (${refs})` : ''
+          }.`
+        );
+      }
+    } finally {
+      setIsSyncingOfflineReports(false);
+    }
+  }, []);
+
+  const retryOfflineIncident = useCallback(async (localId: string) => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+    setIsSyncingOfflineReports(true);
+    try {
+      const result = await coordinator.retryReport(localId);
+      if (result.skippedOffline) {
+        setOfflineSyncNotice('Still offline — retry automatically when internet returns.');
+      } else if (result.synced.length > 0) {
+        const ref = result.synced[0].syncedReferenceCode;
+        setOfflineSyncNotice(
+          `Successfully synchronized offline report${ref ? ` as ${ref}` : ''}.`
+        );
+      }
+    } finally {
+      setIsSyncingOfflineReports(false);
+    }
+  }, []);
+
+  const queueOfflineIncident = useCallback(async (payload: OfflineIncidentPayload) => {
+    const coordinator = offlineCoordinatorRef.current!;
+    const saved = await coordinator.enqueueReport(payload);
+    return saved;
+  }, []);
+
+  const clearOfflineSyncNotice = useCallback(() => setOfflineSyncNotice(null), []);
+
+  const dismissSyncedOfflineReport = useCallback((localId: string) => {
+    setRecentSyncedReports((prev) => prev.filter((item) => item.localId !== localId));
+    void offlineCoordinatorRef.current?.dismissSyncedReport(localId);
+  }, []);
+
+  const clearSyncedOfflineReports = useCallback(() => {
+    setRecentSyncedReports([]);
+    void offlineCoordinatorRef.current?.clearSyncedReports();
+  }, []);
+
+  // Hydrate persisted offline reports and listen for browser online/offline transitions
+  useEffect(() => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+
+    void coordinator.recoverInterruptedItems().catch(() => undefined);
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (
+        apiModeRef.current === 'live_flask' &&
+        getStoredAuthToken() &&
+        userRef.current &&
+        !userRef.current.isDemoUser
+      ) {
+        void syncOfflineReports();
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [syncOfflineReports]);
+
+  // Trigger auto-sync if device comes up online with pending reports after auth hydration
+  useEffect(() => {
+    if (!isOnline || isHydratingAuth || isSyncingOfflineReports) return;
+    if (!user || user.isDemoUser || apiConfig.mode !== 'live_flask' || !getStoredAuthToken()) {
+      return;
+    }
+    if (offlineReports.some((item) => item.syncStatus === 'pending')) {
+      void syncOfflineReports();
+    }
+  }, [
+    apiConfig.mode,
+    isHydratingAuth,
+    isOnline,
+    isSyncingOfflineReports,
+    offlineReports,
+    syncOfflineReports,
+    user,
+  ]);
+
   return (
     <AppContext.Provider
       value={{
@@ -955,6 +1164,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         reviewResourceRequest,
         markNotificationRead,
         markAllNotificationsRead,
+        isOnline,
+        offlineReports,
+        recentSyncedReports,
+        pendingOfflineCount: offlineReports.length,
+        isSyncingOfflineReports,
+        offlineSyncNotice,
+        clearOfflineSyncNotice,
+        dismissSyncedOfflineReport,
+        clearSyncedOfflineReports,
+        queueOfflineIncident,
+        syncOfflineReports,
+        retryOfflineIncident,
       }}
     >
       {children}

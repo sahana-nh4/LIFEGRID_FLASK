@@ -14,8 +14,11 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Truck,
   Users,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -41,6 +44,7 @@ const ALL_NAV_GROUPS: NavGroup[] = [
       { page: 'citizen', label: 'Citizen Portal', icon: Compass, roles: ['citizen', 'admin'] },
       { page: 'volunteer', label: 'Volunteer Ops', icon: Users, roles: ['volunteer', 'admin'] },
       { page: 'admin', label: 'Admin Command', icon: ShieldCheck, roles: ['admin'] },
+      { page: 'ai-command', label: 'AI Command Centre', icon: Sparkles, roles: ['admin'] },
     ],
   },
   {
@@ -70,6 +74,7 @@ const PAGE_TITLES: Record<AppPage, string> = {
   citizen: 'Citizen Portal',
   volunteer: 'Volunteer Operations',
   admin: 'Admin Command Centre',
+  'ai-command': 'AI Command Centre · Emergency Copilot',
   incidents: 'Incident Reporting & Tracking',
   map: 'Interactive Incident Map',
   ai: 'AI Intelligence Hub',
@@ -93,6 +98,8 @@ export const WorkspaceShell: React.FC<{
     logout,
     apiConfig,
     notifications,
+    isOnline,
+    pendingOfflineCount,
     viewStateOverride,
     setViewStateOverride,
     isLoadingData,
@@ -264,7 +271,7 @@ export const WorkspaceShell: React.FC<{
       );
     }
 
-    if (dataError || devStateOverride === 'error') {
+    if ((dataError && page !== 'incidents') || devStateOverride === 'error') {
       return (
         <ErrorStatePanel
           errorMessage={dataError || 'Unable to load workspace data. Please retry.'}
@@ -292,6 +299,26 @@ export const WorkspaceShell: React.FC<{
           actionLabel="Restore View"
           onAction={() => setViewStateOverride('populated')}
         />
+      );
+    }
+
+    if (dataError && page === 'incidents') {
+      return (
+        <div className="space-y-4">
+          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900">
+            <span>
+              Unable to reach live backend records ({dataError}). Offline reporting remains available below.
+            </span>
+            <button
+              type="button"
+              onClick={() => void refreshWorkspaceData()}
+              className="px-3 py-1.5 font-semibold bg-white border border-amber-300 rounded-lg hover:bg-amber-100 shrink-0 self-start sm:self-auto"
+            >
+              Retry Sync
+            </button>
+          </div>
+          {children}
+        </div>
       );
     }
 
@@ -348,6 +375,35 @@ export const WorkspaceShell: React.FC<{
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('incidents')}
+              title={
+                isOnline
+                  ? 'Connection online · Auto-sync ready'
+                  : 'Device offline · Incident reports will queue locally'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                !isOnline
+                  ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                  : pendingOfflineCount > 0
+                  ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              {isOnline ? (
+                <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{isOnline ? 'Online' : 'Offline'}</span>
+              {pendingOfflineCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-white/80 text-[11px] font-mono tabular-nums">
+                  {pendingOfflineCount}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => navigate('notifications')}

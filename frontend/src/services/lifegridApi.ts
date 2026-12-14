@@ -3,9 +3,12 @@ import {
   AiBilingualTranslation,
   AiChatMessage,
   AiClassificationResult,
+  AiCommandAnalysisResponse,
   AiDemandPredictionRow,
   AiDuplicateCandidate,
   AiImageAnalysisResult,
+  AiSimulationResponse,
+  AiSimulationScenarioInput,
   AiSituationSummary,
   AiSmartMatchSuggestion,
   ApiConfig,
@@ -132,14 +135,15 @@ export class FlaskApiError extends Error {
 async function requestFlask<T>(
   config: ApiConfig,
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs: number = config.timeoutMs
 ): Promise<T> {
   const cleanBase = config.baseUrl.replace(/\/+$/, '');
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const url = `${cleanBase}${cleanEndpoint}`;
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), config.timeoutMs);
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   const token = getStoredAuthToken();
   const headers = new Headers(options.headers);
@@ -181,7 +185,7 @@ async function requestFlask<T>(
     }
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new FlaskApiError(
-        `Request timed out after ${config.timeoutMs}ms waiting for Flask API at ${url}.`,
+        `Request timed out after ${timeoutMs}ms waiting for Flask API at ${url}.`,
         cleanEndpoint
       );
     }
@@ -839,16 +843,39 @@ export const lifegridFlaskApi = {
       });
     },
     analyzeImage(config: ApiConfig, formData: FormData) {
-      return requestFlask<AiImageAnalysisResult>(config, '/ai/analyze-image', {
-        method: 'POST',
-        body: formData,
-      });
+      return requestFlask<AiImageAnalysisResult>(
+        config,
+        '/ai/analyze-image',
+        {
+          method: 'POST',
+          body: formData,
+        },
+        Math.max(config.timeoutMs, 30000)
+      );
     },
     chat(
       config: ApiConfig,
       payload: { message: string; role: UserRole; district: string }
     ) {
       return requestFlask<AiChatMessage>(config, '/ai/chat', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    },
+    commandCentreAnalyze(
+      config: ApiConfig,
+      payload: { district?: string | null; incidentId?: string | null; includeResolved?: boolean } = {}
+    ) {
+      return requestFlask<AiCommandAnalysisResponse>(config, '/ai/command-centre/analyze', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    },
+    commandCentreSimulate(
+      config: ApiConfig,
+      payload: { district?: string | null; scenarios: AiSimulationScenarioInput[] }
+    ) {
+      return requestFlask<AiSimulationResponse>(config, '/ai/command-centre/simulate', {
         method: 'POST',
         body: JSON.stringify(payload),
       });

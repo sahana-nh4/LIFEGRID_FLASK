@@ -6,6 +6,7 @@ export type AppPage =
   | 'citizen'
   | 'volunteer'
   | 'admin'
+  | 'ai-command'
   | 'incidents'
   | 'map'
   | 'ai'
@@ -600,4 +601,181 @@ export interface AdminRecognitionAudit {
   transactions: PointTransactionItem[];
   appreciations: VolunteerAppreciationItem[];
   badges: UserBadgeItem[];
+}
+
+export interface AiCommandIncidentRank {
+  incidentId: string;
+  referenceCode: string;
+  title: string;
+  district: string;
+  ward: string;
+  address: string;
+  category: IncidentCategory;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  verificationStatus: 'pending' | 'verified' | 'rejected';
+  affectedPeople: number;
+  assignedVolunteerId?: string | null;
+  assignedUnitName?: string | null;
+  priorityScore: number;
+  locationPrecision: string;
+  reasons: string[];
+  dataUsed: {
+    latitude: number;
+    longitude: number;
+    locationSource: string;
+    reportedAt?: string | null;
+  };
+}
+
+export interface AiCommandStockRecommendation {
+  id: string;
+  sourceType: 'resource_request' | 'incident';
+  requestId?: string | null;
+  hubId: string;
+  hubName: string;
+  hubDistrict: string;
+  sku: string;
+  itemName: string;
+  category: ResourceCategory;
+  unit: string;
+  availableQuantity: number;
+  minimumThreshold: number;
+  recommendedQuantity: number;
+  projectedRemaining: number;
+  targetDistrict: string;
+  targetIncidentId?: string | null;
+  targetIncidentRef?: string | null;
+  targetAddress: string;
+  urgency: IncidentSeverity;
+  confidencePercent: number;
+  distanceKm?: number | null;
+  requiresHumanApproval: boolean;
+  reasons: string[];
+  dataUsed: Record<string, unknown>;
+}
+
+export interface AiCommandVolunteerMatch {
+  id: string;
+  incidentId: string;
+  referenceCode: string;
+  incidentTitle: string;
+  incidentDistrict: string;
+  incidentSeverity: IncidentSeverity;
+  volunteerId: string;
+  volunteerName: string;
+  callSign: string;
+  volunteerDistrict: string;
+  skills: string[];
+  completedMissions: number;
+  distanceKm: number;
+  estimatedEtaMinutes: number;
+  matchScorePercent: number;
+  requiresHumanApproval: boolean;
+  reasons: string[];
+  dataUsed: Record<string, unknown>;
+}
+
+export interface AiCommandPlanStep {
+  priority: number;
+  phase: 'immediate' | 'dispatch' | 'logistics' | 'monitoring';
+  title: string;
+  action: string;
+  targetRef: string;
+  reasons: string[];
+  requiresHumanApproval: boolean;
+}
+
+export interface AiCommandAnalysisResponse {
+  generatedAt: string;
+  scope: {
+    district: string;
+    incidentId?: string | null;
+  };
+  provider: 'gemini' | 'deterministic_engine';
+  advisoryOnly: boolean;
+  requiresHumanApproval: boolean;
+  emergencyAnalysis: {
+    summary: string;
+    totals: {
+      openIncidents: number;
+      criticalIncidents: number;
+      highIncidents: number;
+      pendingVerification: number;
+      unassignedIncidents: number;
+      totalAffectedPeople: number;
+      availableVolunteers: number;
+      totalVolunteers: number;
+      openResourceRequests: number;
+      supplyHubsCount: number;
+      deficitHubsCount: number;
+    };
+    rankedIncidents: AiCommandIncidentRank[];
+    unavailableData: string[];
+  };
+  stockRecommendations: AiCommandStockRecommendation[];
+  volunteerMatches: AiCommandVolunteerMatch[];
+  responsePlan: {
+    headline: string;
+    rationale: string;
+    steps: AiCommandPlanStep[];
+    unavailableData: string[];
+  };
+}
+
+export interface AiSimulationAllocationLine {
+  hubId: string;
+  sku: string;
+  quantity: number;
+  targetDistrict: string;
+  incidentId?: string;
+}
+
+export interface AiSimulationScenarioInput {
+  id?: string;
+  name: string;
+  allocations: AiSimulationAllocationLine[];
+}
+
+export interface AiSimulationScenarioResult {
+  id: string;
+  name: string;
+  feasible: boolean;
+  totalUnitsAllocated: number;
+  estimatedPeopleServed: number;
+  affectedPopulationInScope: number;
+  estimatedCoveragePercent: number | null;
+  hubsImpacted: {
+    hubId: string;
+    hubName: string;
+    hubDistrict: string;
+    beforeStatus: 'nominal' | 'low_stock' | 'critical_deficit';
+    projectedStatus: 'nominal' | 'low_stock' | 'critical_deficit';
+    items: {
+      sku: string;
+      itemName: string;
+      unit: string;
+      currentQty: number;
+      allocatedQty: number;
+      projectedQty: number;
+      minimumThreshold: number;
+      shortfallQty: number;
+    }[];
+  }[];
+  shortfalls: string[];
+  warnings: string[];
+  reasons: string[];
+}
+
+export interface AiSimulationResponse {
+  simulatedAt: string;
+  mutatedDatabase: boolean;
+  scopeDistrict: string;
+  affectedPopulationInScope: number;
+  scenarios: AiSimulationScenarioResult[];
+  comparisonSummary: {
+    recommendedScenarioId: string | null;
+    recommendedScenarioName: string | null;
+    reasons: string[];
+  };
 }
