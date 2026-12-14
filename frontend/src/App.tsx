@@ -9,6 +9,7 @@ import { AuthPage } from './pages/AuthPage';
 import { CitizenDashboard } from './pages/CitizenDashboard';
 import { VolunteerDashboard } from './pages/VolunteerDashboard';
 import { AdminCommandCentre } from './pages/AdminCommandCentre';
+import { AiCommandCentrePage } from './pages/AiCommandCentrePage';
 import { IncidentsPage } from './pages/IncidentsPage';
 import { IncidentMapPage } from './pages/IncidentMapPage';
 import { AiIntelligencePage } from './pages/AiIntelligencePage';
@@ -55,6 +56,9 @@ const PageRouter: React.FC = () => {
     case 'admin':
       if (user && user.role !== 'admin') return renderRoleFallback();
       return <AdminCommandCentre />;
+    case 'ai-command':
+      if (user && user.role !== 'admin') return renderRoleFallback();
+      return <AiCommandCentrePage />;
     case 'incidents':
       return <IncidentsPage />;
     case 'map':

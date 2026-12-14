@@ -3,6 +3,7 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
 from app.services.ai import (
+    analyze_command_centre,
     analyze_incident_image,
     classify_incident,
     compute_smart_matches,
@@ -10,9 +11,10 @@ from app.services.ai import (
     find_duplicate_candidates,
     generate_situation_summary,
     predict_resource_demand,
+    simulate_resource_scenarios,
     translate_bilingual,
 )
-from app.utils.authz import get_current_user
+from app.utils.authz import get_current_user, require_roles
 
 ai_bp = Blueprint("ai", __name__, url_prefix="/ai")
 
@@ -93,3 +95,19 @@ def ai_chat():
     return jsonify(
         conversational_copilot(payload, current_user)
     ), 200
+
+
+@ai_bp.post("/command-centre/analyze")
+@require_roles("admin")
+def ai_command_centre_analyze():
+    current_user = get_current_user()
+    payload = request.get_json(silent=True) or {}
+    return jsonify(analyze_command_centre(payload, current_user=current_user)), 200
+
+
+@ai_bp.post("/command-centre/simulate")
+@require_roles("admin")
+def ai_command_centre_simulate():
+    current_user = get_current_user()
+    payload = request.get_json(silent=True) or {}
+    return jsonify(simulate_resource_scenarios(payload, current_user=current_user)), 200

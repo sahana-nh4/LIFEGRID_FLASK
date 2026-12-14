@@ -294,7 +294,12 @@ export function createOfflineSyncCoordinator(options: OfflineSyncCoordinatorOpti
     inFlightIds.add(targetId);
     try {
       const current = await storage.get(targetId);
-      if (!current || current.syncStatus === 'syncing' || current.syncStatus === 'synced') {
+      if (
+        !current ||
+        current.syncStatus === 'syncing' ||
+        current.syncStatus === 'synced' ||
+        Boolean(current.syncedIncidentId)
+      ) {
         return { status: 'skipped' };
       }
 
@@ -309,8 +314,15 @@ export function createOfflineSyncCoordinator(options: OfflineSyncCoordinatorOpti
       await notifyQueue();
 
       const createdIncident = await options.submitIncident(current.payload);
-      if (!createdIncident || !createdIncident.id) {
-        throw new Error('Server did not return a valid incident confirmation.');
+      if (
+        !createdIncident ||
+        !createdIncident.id ||
+        !createdIncident.referenceCode ||
+        createdIncident.isDemoRecord
+      ) {
+        throw new Error(
+          'Backend persistence confirmation missing. Report remains queued until saved to the server database.'
+        );
       }
 
       const syncedRecord: OfflineQueuedIncident = {
@@ -322,8 +334,9 @@ export function createOfflineSyncCoordinator(options: OfflineSyncCoordinatorOpti
         updatedAt: new Date().toISOString(),
       };
 
-      // Remove from persistent offline queue only after confirmed server creation.
-      await storage.delete(targetId);
+      // Persist confirmed Synced record in IndexedDB so status and reference code survive browser restart.
+      // Guarded against duplicate re-submission by syncStatus === 'synced' and syncedIncidentId checks.
+      await storage.put(syncedRecord);
       await notifyQueue();
       options.onItemSynced?.(syncedRecord, createdIncident);
       return { status: 'synced', record: syncedRecord };
@@ -433,12 +446,36 @@ export function createOfflineSyncCoordinator(options: OfflineSyncCoordinatorOpti
     };
   };
 
+  const dismissSyncedReport = async (localId: string): Promise<void> => {
+    const record = await storage.get(localId);
+    if (!record || record.syncStatus !== 'synced') {
+      return;
+    }
+    await storage.delete(localId);
+    await notifyQueue();
+  };
+
+  const clearSyncedReports = async (): Promise<number> => {
+    const items = await storage.list();
+    let removed = 0;
+    for (const item of items) {
+      if (item.syncStatus === 'synced') {
+        await storage.delete(item.localId);
+        removed += 1;
+      }
+    }
+    await notifyQueue();
+    return removed;
+  };
+
   return {
     listReports: notifyQueue,
     recoverInterruptedItems,
     enqueueReport,
     syncPendingReports,
     retryReport,
+    dismissSyncedReport,
+    clearSyncedReports,
     isSyncInFlight: () => Boolean(activeSyncPromise) || inFlightIds.size > 0,
   };
 }

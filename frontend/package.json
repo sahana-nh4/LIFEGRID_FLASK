@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/offlineIncidentQueue.test.ts"
+    "test": "tsx --test tests/offlineIncidentQueue.test.ts tests/lifegridApiTimeout.test.ts tests/aiCommandCentreApi.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

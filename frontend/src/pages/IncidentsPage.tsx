@@ -61,6 +61,7 @@ export const IncidentsPage: React.FC = () => {
     offlineSyncNotice,
     clearOfflineSyncNotice,
     dismissSyncedOfflineReport,
+    clearSyncedOfflineReports,
     queueOfflineIncident,
     syncOfflineReports,
     retryOfflineIncident,
@@ -462,6 +463,21 @@ export const IncidentsPage: React.FC = () => {
             onDismiss={clearOfflineSyncNotice}
           />
         )}
+
+        {/* Offline Emergency Reports Dashboard (always visible near top of Incidents & Tracking) */}
+        <OfflineReportsPanel
+          isOnline={isOnline}
+          offlineReports={offlineReports}
+          recentSyncedReports={recentSyncedReports}
+          pendingCount={pendingOfflineCount}
+          isSyncing={isSyncingOfflineReports}
+          onSyncAll={() => void syncOfflineReports()}
+          onRetryOne={(localId) => void retryOfflineIncident(localId)}
+          onDismissSynced={dismissSyncedOfflineReport}
+          onClearSynced={clearSyncedOfflineReports}
+          onViewSyncedIncident={(incidentId) => setSelectedIncidentId(incidentId)}
+        />
+
         {showCreateForm && (
           <section className="bg-white border border-slate-200 rounded-xl p-6">
             <div className="flex items-center justify-between pb-4 border-b border-slate-200">
@@ -482,6 +498,15 @@ export const IncidentsPage: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {!isOnline && (
+              <div className="mt-4">
+                <AlertBanner
+                  tone="warning"
+                  message="Device is currently offline. Submitting this form will save the report locally in IndexedDB and sync automatically once internet returns."
+                />
+              </div>
+            )}
 
             {formError && (
               <p role="alert" className="mt-4 text-xs text-red-700 font-medium bg-red-50 border border-red-200 rounded-lg px-3 py-2">
@@ -790,19 +815,6 @@ export const IncidentsPage: React.FC = () => {
             </form>
           </section>
         )}
-
-        {/* Offline Emergency Reports Dashboard */}
-        <OfflineReportsPanel
-          isOnline={isOnline}
-          offlineReports={offlineReports}
-          recentSyncedReports={recentSyncedReports}
-          pendingCount={pendingOfflineCount}
-          isSyncing={isSyncingOfflineReports}
-          onSyncAll={() => void syncOfflineReports()}
-          onRetryOne={(localId) => void retryOfflineIncident(localId)}
-          onDismissSynced={dismissSyncedOfflineReport}
-          onViewSyncedIncident={(incidentId) => setSelectedIncidentId(incidentId)}
-        />
 
         {/* Two-Column Incident List + Detailed Dossier */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

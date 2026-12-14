@@ -214,7 +214,7 @@ test('IndexedDB storage adapter persists, lists, retrieves, and deletes queued r
   assert.deepEqual(await storage.list(), []);
 });
 
-test('syncPendingReports skips when offline and removes item only after server confirmation', async () => {
+test('syncPendingReports skips when offline and persists confirmed Synced record in IndexedDB', async () => {
   const storage = createMemoryOfflineStorage();
   let online = false;
   const observedStatuses: string[] = [];
@@ -248,8 +248,12 @@ test('syncPendingReports skips when offline and removes item only after server c
   assert.equal(onlineAttempt.synced.length, 1);
   assert.equal(onlineAttempt.synced[0].syncedReferenceCode, 'INC-2026-KA-4411');
 
-  // Removed from persistent queue after server confirmation
-  assert.equal((await storage.list()).length, 0);
+  // Persisted as synced with server reference code so dashboard survives browser restart
+  const persisted = await storage.list();
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].syncStatus, 'synced');
+  assert.equal(persisted[0].syncedIncidentId, 'inc-srv-1');
+  assert.equal(persisted[0].syncedReferenceCode, 'INC-2026-KA-4411');
   assert.equal(syncedNotices.length, 1);
   assert.equal(syncedNotices[0].syncStatus, 'synced');
   assert.ok(observedStatuses.includes(`${queued.localId}:syncing`));
@@ -281,12 +285,15 @@ test('failed sync preserves item in queue and Retry succeeds later', async () =>
   assert.equal(remaining[0].attempts, 1);
   assert.match(remaining[0].lastError || '', /Temporary 503/);
 
-  // Server recovers -> Retry button succeeds and deletes item from queue
+  // Server recovers -> Retry button succeeds and persists confirmed synced record
   shouldFail = false;
   const retryResult = await coordinator.retryReport(queued.localId);
   assert.equal(retryResult.synced.length, 1);
   assert.equal(retryResult.synced[0].syncedReferenceCode, 'INC-2026-KA-8899');
-  assert.equal((await storage.list()).length, 0);
+  const persisted = await storage.list();
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].syncStatus, 'synced');
+  assert.equal(persisted[0].syncedIncidentId, 'inc-srv-2');
 });
 
 test('duplicate prevention blocks simultaneous sync calls and rapid retry clicks', async () => {
@@ -322,7 +329,15 @@ test('duplicate prevention blocks simultaneous sync calls and rapid retry clicks
   assert.equal(resA.synced.length, 1);
   assert.equal(resB.alreadySyncing, true);
   assert.equal(resRetry.alreadySyncing, true);
-  assert.equal((await storage.list()).length, 0);
+
+  // Subsequent sync/retry calls skip already-synced items without calling submitIncident again
+  await coordinator.syncPendingReports();
+  const duplicateRetry = await coordinator.retryReport(queued.localId);
+  assert.equal(submitCalls, 1);
+  assert.equal(duplicateRetry.synced.length, 0);
+  const persisted = await storage.list();
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].syncStatus, 'synced');
 });
 
 test('interrupted syncing records recover back to pending and network errors are classified safely', async () => {
@@ -350,7 +365,9 @@ test('interrupted syncing records recover back to pending and network errors are
 
   const syncOutcome = await coordinator.syncPendingReports();
   assert.equal(syncOutcome.synced.length, 1);
-  assert.equal((await storage.list()).length, 0);
+  const persisted = await storage.list();
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].syncStatus, 'synced');
 
   // Network classification checks
   assert.equal(isNetworkConnectivityError(new TypeError('Failed to fetch')), true);
@@ -362,4 +379,131 @@ test('interrupted syncing records recover back to pending and network errors are
     isNetworkConnectivityError({ name: 'FlaskApiError', status: 400, message: 'District is required.' }),
     false
   );
+});
+
+test('synced report survives simulated browser close and reopen in both server incident list and dashboard queue without duplicates', async () => {
+  const sharedIndexedDb = createMockIndexedDbFactory();
+  const persistentServerIncidents = new Map<string, Incident>();
+  let submitCalls = 0;
+
+  // Browser Session 1: user queues report while offline, reloads offline, then reconnects
+  const session1Coordinator = createOfflineSyncCoordinator({
+    storage: createIndexedDbStorage(sharedIndexedDb),
+    isOnline: () => false,
+    submitIncident: async () => {
+      throw new Error('Offline');
+    },
+  });
+
+  const offlineSaved = await session1Coordinator.enqueueReport(
+    buildSamplePayload({ title: 'Collapsed culvert near Yelahanka' })
+  );
+  assert.equal(offlineSaved.syncStatus, 'pending');
+
+  // Reconnect in Session 1 (still same browser session before tab close)
+  const session1OnlineCoordinator = createOfflineSyncCoordinator({
+    storage: createIndexedDbStorage(sharedIndexedDb),
+    isOnline: () => true,
+    submitIncident: async (payload) => {
+      submitCalls += 1;
+      const saved = buildConfirmedIncident(payload, 'inc-db-501', 'INC-2026-KA-5501');
+      persistentServerIncidents.set(saved.id, saved);
+      return saved;
+    },
+  });
+
+  const recoveredBeforeSync = await session1OnlineCoordinator.recoverInterruptedItems();
+  assert.equal(recoveredBeforeSync.length, 1);
+  assert.equal(recoveredBeforeSync[0].syncStatus, 'pending');
+
+  const syncRes = await session1OnlineCoordinator.syncPendingReports();
+  assert.equal(syncRes.synced.length, 1);
+  assert.equal(syncRes.synced[0].syncedReferenceCode, 'INC-2026-KA-5501');
+  assert.equal(submitCalls, 1);
+
+  // Browser Tab Closed -> Reopened in Brand New App Session (same persistent IDB + server DB)
+  let hydratedQueueItems: OfflineQueuedIncident[] = [];
+  const session2Coordinator = createOfflineSyncCoordinator({
+    storage: createIndexedDbStorage(sharedIndexedDb),
+    isOnline: () => true,
+    onQueueChange: (items) => {
+      hydratedQueueItems = items;
+    },
+    submitIncident: async (payload) => {
+      submitCalls += 1;
+      const dup = buildConfirmedIncident(payload, 'inc-db-dup', 'INC-2026-KA-9999');
+      persistentServerIncidents.set(dup.id, dup);
+      return dup;
+    },
+  });
+
+  await session2Coordinator.recoverInterruptedItems();
+
+  // Dashboard hydrated from IndexedDB still shows the Synced item with server reference code
+  assert.equal(hydratedQueueItems.length, 1);
+  assert.equal(hydratedQueueItems[0].localId, offlineSaved.localId);
+  assert.equal(hydratedQueueItems[0].syncStatus, 'synced');
+  assert.equal(hydratedQueueItems[0].syncedIncidentId, 'inc-db-501');
+  assert.equal(hydratedQueueItems[0].syncedReferenceCode, 'INC-2026-KA-5501');
+
+  // Normal Incidents list hydrated from server DB also contains the synced incident
+  const serverList = Array.from(persistentServerIncidents.values());
+  assert.equal(serverList.length, 1);
+  assert.equal(serverList[0].id, 'inc-db-501');
+  assert.equal(serverList[0].referenceCode, 'INC-2026-KA-5501');
+
+  // Re-running auto-sync on Session 2 startup does NOT submit a duplicate
+  await session2Coordinator.syncPendingReports();
+  assert.equal(submitCalls, 1);
+  assert.equal(persistentServerIncidents.size, 1);
+});
+
+test('never marks report Synced for demo records and supports dismissing/clearing only synced items', async () => {
+  const storage = createMemoryOfflineStorage();
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => true,
+    submitIncident: async (payload) => ({
+      ...buildConfirmedIncident(payload, 'inc-demo-1', 'INC-2026-KA-0001'),
+      isDemoRecord: true,
+    }),
+  });
+
+  const demoAttemptItem = await coordinator.enqueueReport(
+    buildSamplePayload({ title: 'Demo fallback rejection check' })
+  );
+  const res = await coordinator.syncPendingReports();
+  assert.equal(res.synced.length, 0);
+  assert.equal(res.failed.length, 1);
+  assert.equal((await storage.get(demoAttemptItem.localId))?.syncStatus, 'failed');
+
+  // Now test dismissSyncedReport and clearSyncedReports leave pending/failed items intact
+  const realCoordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => true,
+    submitIncident: async (payload) =>
+      buildConfirmedIncident(payload, 'inc-real-9', 'INC-2026-KA-9911'),
+  });
+  // Retry makes demoAttemptItem synced; enqueue a second item offline/via direct put as pending
+  await realCoordinator.retryReport(demoAttemptItem.localId);
+  await storage.put({
+    localId: 'offline-still-pending',
+    payload: buildSamplePayload({ title: 'Still pending item' }),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    syncStatus: 'pending',
+    attempts: 0,
+    lastError: null,
+  });
+
+  // Trying to dismiss a pending item must be ignored
+  await realCoordinator.dismissSyncedReport('offline-still-pending');
+  assert.ok(await storage.get('offline-still-pending'));
+
+  // Dismissing / clearing synced removes synced items only
+  const removedCount = await realCoordinator.clearSyncedReports();
+  assert.equal(removedCount, 1);
+  const remaining = await storage.list();
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].localId, 'offline-still-pending');
 });
