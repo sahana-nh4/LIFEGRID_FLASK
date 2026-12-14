@@ -1,0 +1,365 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  createIndexedDbStorage,
+  createMemoryOfflineStorage,
+  createOfflineSyncCoordinator,
+  isNetworkConnectivityError,
+  OfflineIncidentPayload,
+  OfflineQueuedIncident,
+} from '../src/services/offlineIncidentQueue.ts';
+import type { Incident } from '../src/types/lifegrid.ts';
+
+function buildSamplePayload(overrides: Partial<OfflineIncidentPayload> = {}): OfflineIncidentPayload {
+  return {
+    title: 'Flooded arterial road near Hebbal',
+    description: 'Knee-deep water blocking emergency vehicles near service lane.',
+    category: 'flood_waterlogging',
+    severity: 'high',
+    country: 'India',
+    state: 'Karnataka',
+    district: 'Bengaluru Urban',
+    ward: 'Hebbal',
+    address: 'Ring Road Junction',
+    reportedBy: 'Citizen Tester',
+    reporterPhone: '+91 98450 11223',
+    affectedPeople: 20,
+    ...overrides,
+  };
+}
+
+function buildConfirmedIncident(
+  payload: OfflineIncidentPayload,
+  id: string,
+  refCode: string
+): Incident {
+  const now = new Date().toISOString();
+  return {
+    id,
+    referenceCode: refCode,
+    title: payload.title,
+    description: payload.description,
+    category: payload.category,
+    severity: payload.severity,
+    status: 'reported',
+    verificationStatus: 'pending',
+    district: payload.district,
+    ward: payload.ward,
+    address: payload.address,
+    latitude: payload.latitude ?? 13.0358,
+    longitude: payload.longitude ?? 77.597,
+    reportedBy: payload.reportedBy,
+    reporterPhone: payload.reporterPhone,
+    reportedAt: now,
+    updatedAt: now,
+    affectedPeople: payload.affectedPeople,
+    timeline: [],
+  };
+}
+
+function createMockIndexedDbFactory(): IDBFactory {
+  const stores = new Map<string, Map<string, OfflineQueuedIncident>>();
+
+  const makeRequest = <T>(executor: () => T): IDBRequest<T> => {
+    const req = {
+      result: undefined as unknown as T,
+      error: null as DOMException | null,
+      onsuccess: null as ((ev: Event) => void) | null,
+      onerror: null as ((ev: Event) => void) | null,
+    };
+    queueMicrotask(() => {
+      try {
+        req.result = executor();
+        req.onsuccess?.(new Event('success'));
+      } catch (err) {
+        req.error = err as DOMException;
+        req.onerror?.(new Event('error'));
+      }
+    });
+    return req as unknown as IDBRequest<T>;
+  };
+
+  return {
+    open(name: string) {
+      const openReq = {
+        result: null as unknown as IDBDatabase,
+        error: null,
+        onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => void) | null,
+        onsuccess: null as ((ev: Event) => void) | null,
+        onerror: null as ((ev: Event) => void) | null,
+      };
+
+      queueMicrotask(() => {
+        const hadStore = stores.has(name);
+        if (!hadStore) {
+          stores.set(name, new Map());
+        }
+        const backing = stores.get(name)!;
+
+        const fakeDb = {
+          objectStoreNames: {
+            contains: (storeName: string) => storeName === 'queued_incidents' && hadStore,
+          },
+          createObjectStore: () => ({
+            createIndex: () => undefined,
+          }),
+          transaction: () => {
+            const tx = {
+              oncomplete: null as ((ev: Event) => void) | null,
+              onerror: null as ((ev: Event) => void) | null,
+              onabort: null as ((ev: Event) => void) | null,
+              error: null,
+              objectStore: () => ({
+                getAll: () => {
+                  const req = makeRequest(() => Array.from(backing.values()).map((v) => structuredClone(v)));
+                  queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  return req;
+                },
+                get: (key: string) => {
+                  const req = makeRequest(() => {
+                    const row = backing.get(key);
+                    return row ? structuredClone(row) : undefined;
+                  });
+                  queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  return req;
+                },
+                put: (record: OfflineQueuedIncident) => {
+                  const req = makeRequest(() => {
+                    backing.set(record.localId, structuredClone(record));
+                    return record.localId;
+                  });
+                  queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  return req;
+                },
+                delete: (key: string) => {
+                  const req = makeRequest(() => {
+                    backing.delete(key);
+                    return undefined;
+                  });
+                  queueMicrotask(() => tx.oncomplete?.(new Event('complete')));
+                  return req;
+                },
+              }),
+            };
+            return tx as unknown as IDBTransaction;
+          },
+          close: () => undefined,
+        } as unknown as IDBDatabase;
+
+        openReq.result = fakeDb;
+        if (!hadStore) {
+          openReq.onupgradeneeded?.(new Event('upgradeneeded') as IDBVersionChangeEvent);
+        }
+        openReq.onsuccess?.(new Event('success'));
+      });
+
+      return openReq as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+}
+
+test('offline queue stores report fields safely without tokens or passwords', async () => {
+  const storage = createMemoryOfflineStorage();
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => false,
+    submitIncident: async () => {
+      throw new Error('Should not submit while offline');
+    },
+  });
+
+  const unsafePayload = {
+    ...buildSamplePayload(),
+    token: 'jwt-secret-token',
+    access_token: 'jwt-secret-access',
+    password: 'SecretPassword123!',
+    authorization: 'Bearer secret',
+  } as unknown as OfflineIncidentPayload;
+
+  const saved = await coordinator.enqueueReport(unsafePayload);
+  assert.ok(saved.localId.startsWith('offline-'));
+  assert.equal(saved.syncStatus, 'pending');
+  assert.ok(Date.parse(saved.createdAt) > 0);
+  assert.equal(saved.payload.title, 'Flooded arterial road near Hebbal');
+
+  const serialized = JSON.stringify(await storage.list());
+  assert.equal(serialized.includes('jwt-secret-token'), false);
+  assert.equal(serialized.includes('jwt-secret-access'), false);
+  assert.equal(serialized.includes('SecretPassword123!'), false);
+  assert.equal(serialized.includes('Bearer secret'), false);
+});
+
+test('IndexedDB storage adapter persists, lists, retrieves, and deletes queued reports', async () => {
+  const storage = createIndexedDbStorage(createMockIndexedDbFactory());
+  const sampleRecord: OfflineQueuedIncident = {
+    localId: 'offline-idb-1',
+    payload: buildSamplePayload(),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    syncStatus: 'pending',
+    attempts: 0,
+    lastError: null,
+  };
+
+  await storage.put(sampleRecord);
+  const all = await storage.list();
+  assert.equal(all.length, 1);
+  assert.equal(all[0].localId, 'offline-idb-1');
+
+  const single = await storage.get('offline-idb-1');
+  assert.equal(single?.payload.district, 'Bengaluru Urban');
+
+  await storage.delete('offline-idb-1');
+  assert.deepEqual(await storage.list(), []);
+});
+
+test('syncPendingReports skips when offline and removes item only after server confirmation', async () => {
+  const storage = createMemoryOfflineStorage();
+  let online = false;
+  const observedStatuses: string[] = [];
+  const syncedNotices: OfflineQueuedIncident[] = [];
+
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => online,
+    onQueueChange: (items) => {
+      for (const item of items) {
+        observedStatuses.push(`${item.localId}:${item.syncStatus}`);
+      }
+    },
+    onItemSynced: (syncedRecord) => {
+      syncedNotices.push(syncedRecord);
+    },
+    submitIncident: async (payload) =>
+      buildConfirmedIncident(payload, 'inc-srv-1', 'INC-2026-KA-4411'),
+  });
+
+  const queued = await coordinator.enqueueReport(buildSamplePayload());
+
+  const offlineAttempt = await coordinator.syncPendingReports();
+  assert.equal(offlineAttempt.skippedOffline, true);
+  assert.equal((await storage.list()).length, 1);
+
+  // Restore connectivity and sync automatically
+  online = true;
+  const onlineAttempt = await coordinator.syncPendingReports();
+  assert.equal(onlineAttempt.skippedOffline, false);
+  assert.equal(onlineAttempt.synced.length, 1);
+  assert.equal(onlineAttempt.synced[0].syncedReferenceCode, 'INC-2026-KA-4411');
+
+  // Removed from persistent queue after server confirmation
+  assert.equal((await storage.list()).length, 0);
+  assert.equal(syncedNotices.length, 1);
+  assert.equal(syncedNotices[0].syncStatus, 'synced');
+  assert.ok(observedStatuses.includes(`${queued.localId}:syncing`));
+});
+
+test('failed sync preserves item in queue and Retry succeeds later', async () => {
+  const storage = createMemoryOfflineStorage();
+  let shouldFail = true;
+
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => true,
+    submitIncident: async (payload) => {
+      if (shouldFail) {
+        throw new Error('Temporary 503 service unavailable');
+      }
+      return buildConfirmedIncident(payload, 'inc-srv-2', 'INC-2026-KA-8899');
+    },
+  });
+
+  const queued = await coordinator.enqueueReport(buildSamplePayload());
+  const firstRun = await coordinator.syncPendingReports();
+  assert.equal(firstRun.synced.length, 0);
+  assert.equal(firstRun.failed.length, 1);
+
+  const remaining = await storage.list();
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].syncStatus, 'failed');
+  assert.equal(remaining[0].attempts, 1);
+  assert.match(remaining[0].lastError || '', /Temporary 503/);
+
+  // Server recovers -> Retry button succeeds and deletes item from queue
+  shouldFail = false;
+  const retryResult = await coordinator.retryReport(queued.localId);
+  assert.equal(retryResult.synced.length, 1);
+  assert.equal(retryResult.synced[0].syncedReferenceCode, 'INC-2026-KA-8899');
+  assert.equal((await storage.list()).length, 0);
+});
+
+test('duplicate prevention blocks simultaneous sync calls and rapid retry clicks', async () => {
+  const storage = createMemoryOfflineStorage();
+  let submitCalls = 0;
+  let releaseSubmit!: (inc: Incident) => void;
+
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => true,
+    submitIncident: () =>
+      new Promise<Incident>((resolve) => {
+        submitCalls += 1;
+        releaseSubmit = resolve;
+      }),
+  });
+
+  const queued = await coordinator.enqueueReport(buildSamplePayload());
+
+  // Trigger overlapping batch syncs and concurrent manual retry simultaneously
+  const batchA = coordinator.syncPendingReports();
+  const batchB = coordinator.syncPendingReports();
+  const rapidRetry = coordinator.retryReport(queued.localId);
+
+  // Wait a microtask tick for syncSingleRecord to hit submitIncident
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(submitCalls, 1);
+
+  releaseSubmit(buildConfirmedIncident(queued.payload, 'inc-dedup-1', 'INC-2026-KA-9001'));
+  const [resA, resB, resRetry] = await Promise.all([batchA, batchB, rapidRetry]);
+
+  assert.equal(submitCalls, 1);
+  assert.equal(resA.synced.length, 1);
+  assert.equal(resB.alreadySyncing, true);
+  assert.equal(resRetry.alreadySyncing, true);
+  assert.equal((await storage.list()).length, 0);
+});
+
+test('interrupted syncing records recover back to pending and network errors are classified safely', async () => {
+  const storage = createMemoryOfflineStorage();
+  await storage.put({
+    localId: 'offline-crashed-1',
+    payload: buildSamplePayload(),
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    syncStatus: 'syncing',
+    attempts: 1,
+    lastError: null,
+  });
+
+  const coordinator = createOfflineSyncCoordinator({
+    storage,
+    isOnline: () => true,
+    submitIncident: async (payload) =>
+      buildConfirmedIncident(payload, 'inc-rec-1', 'INC-2026-KA-7777'),
+  });
+
+  const recovered = await coordinator.recoverInterruptedItems();
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].syncStatus, 'pending');
+
+  const syncOutcome = await coordinator.syncPendingReports();
+  assert.equal(syncOutcome.synced.length, 1);
+  assert.equal((await storage.list()).length, 0);
+
+  // Network classification checks
+  assert.equal(isNetworkConnectivityError(new TypeError('Failed to fetch')), true);
+  assert.equal(
+    isNetworkConnectivityError({ name: 'FlaskApiError', message: 'Unable to reach the LIFEGRID service.' }),
+    true
+  );
+  assert.equal(
+    isNetworkConnectivityError({ name: 'FlaskApiError', status: 400, message: 'District is required.' }),
+    false
+  );
+});

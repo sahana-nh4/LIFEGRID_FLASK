@@ -16,6 +16,8 @@ import {
   ShieldCheck,
   Truck,
   Users,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -93,6 +95,8 @@ export const WorkspaceShell: React.FC<{
     logout,
     apiConfig,
     notifications,
+    isOnline,
+    pendingOfflineCount,
     viewStateOverride,
     setViewStateOverride,
     isLoadingData,
@@ -348,6 +352,35 @@ export const WorkspaceShell: React.FC<{
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => navigate('incidents')}
+              title={
+                isOnline
+                  ? 'Connection online · Auto-sync ready'
+                  : 'Device offline · Incident reports will queue locally'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                !isOnline
+                  ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                  : pendingOfflineCount > 0
+                  ? 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                  : 'hidden sm:inline-flex bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+              }`}
+            >
+              {isOnline ? (
+                <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>{isOnline ? 'Online' : 'Offline'}</span>
+              {pendingOfflineCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-white/80 text-[11px] font-mono tabular-nums">
+                  {pendingOfflineCount}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => navigate('notifications')}

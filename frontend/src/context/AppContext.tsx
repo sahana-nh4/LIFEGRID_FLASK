@@ -1,4 +1,11 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { DISTRICT_COORDS } from '../data/districts';
 import {
   DEMO_INCIDENTS,
@@ -16,6 +23,11 @@ import {
   saveApiConfig,
   setStoredAuthToken,
 } from '../services/lifegridApi';
+import {
+  createOfflineSyncCoordinator,
+  OfflineIncidentPayload,
+  OfflineQueuedIncident,
+} from '../services/offlineIncidentQueue';
 import {
   ApiConfig,
   ApiHealthStatus,
@@ -176,6 +188,19 @@ interface AppContextValue {
   ) => Promise<ResourceRequest>;
   markNotificationRead: (id: string) => Promise<void>;
   markAllNotificationsRead: () => Promise<void>;
+
+  // Offline Emergency Reporting
+  isOnline: boolean;
+  offlineReports: OfflineQueuedIncident[];
+  recentSyncedReports: OfflineQueuedIncident[];
+  pendingOfflineCount: number;
+  isSyncingOfflineReports: boolean;
+  offlineSyncNotice: string | null;
+  clearOfflineSyncNotice: () => void;
+  dismissSyncedOfflineReport: (localId: string) => void;
+  queueOfflineIncident: (payload: OfflineIncidentPayload) => Promise<OfflineQueuedIncident>;
+  syncOfflineReports: () => Promise<void>;
+  retryOfflineIncident: (localId: string) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -212,6 +237,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getStoredApiConfig().mode === 'demo' ? DEMO_INCIDENTS[0]?.id ?? null : null
   );
   const [incidentDraft, setIncidentDraft] = useState<IncidentFormDraft | null>(null);
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  );
+  const [offlineReports, setOfflineReports] = useState<OfflineQueuedIncident[]>([]);
+  const [recentSyncedReports, setRecentSyncedReports] = useState<OfflineQueuedIncident[]>([]);
+  const [isSyncingOfflineReports, setIsSyncingOfflineReports] = useState(false);
+  const [offlineSyncNotice, setOfflineSyncNotice] = useState<string | null>(null);
 
   const navigate = useCallback((nextPage: AppPage) => {
     setPage(nextPage);
@@ -277,6 +310,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     if (!getStoredAuthToken()) {
+      setIsLoadingData(false);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       setIsLoadingData(false);
       return;
     }
@@ -912,6 +949,130 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }, [apiConfig]);
 
+  const createIncidentRef = useRef(createIncident);
+  createIncidentRef.current = createIncident;
+
+  const apiModeRef = useRef(apiConfig.mode);
+  apiModeRef.current = apiConfig.mode;
+
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  const offlineCoordinatorRef = useRef<ReturnType<typeof createOfflineSyncCoordinator> | null>(
+    null
+  );
+  if (!offlineCoordinatorRef.current) {
+    offlineCoordinatorRef.current = createOfflineSyncCoordinator({
+      submitIncident: async (payload) => {
+        if (apiModeRef.current === 'live_flask' && (!getStoredAuthToken() || !userRef.current)) {
+          throw new Error('Sign in required before pending offline reports can synchronize.');
+        }
+        return createIncidentRef.current(payload);
+      },
+      isOnline: () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false),
+      onQueueChange: (items) => {
+        setOfflineReports(items);
+      },
+      onItemSynced: (syncedRecord) => {
+        setRecentSyncedReports((prev) => [syncedRecord, ...prev.slice(0, 9)]);
+      },
+    });
+  }
+
+  const syncOfflineReports = useCallback(async () => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+    setIsSyncingOfflineReports(true);
+    try {
+      const result = await coordinator.syncPendingReports();
+      if (!result.skippedOffline && !result.alreadySyncing && result.synced.length > 0) {
+        const count = result.synced.length;
+        const refs = result.synced
+          .map((item) => item.syncedReferenceCode)
+          .filter(Boolean)
+          .join(', ');
+        setOfflineSyncNotice(
+          `Successfully synchronized ${count} offline emergency report${count > 1 ? 's' : ''}${
+            refs ? ` (${refs})` : ''
+          }.`
+        );
+      }
+    } finally {
+      setIsSyncingOfflineReports(false);
+    }
+  }, []);
+
+  const retryOfflineIncident = useCallback(async (localId: string) => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+    setIsSyncingOfflineReports(true);
+    try {
+      const result = await coordinator.retryReport(localId);
+      if (result.skippedOffline) {
+        setOfflineSyncNotice('Still offline — retry automatically when internet returns.');
+      } else if (result.synced.length > 0) {
+        const ref = result.synced[0].syncedReferenceCode;
+        setOfflineSyncNotice(
+          `Successfully synchronized offline report${ref ? ` as ${ref}` : ''}.`
+        );
+      }
+    } finally {
+      setIsSyncingOfflineReports(false);
+    }
+  }, []);
+
+  const queueOfflineIncident = useCallback(async (payload: OfflineIncidentPayload) => {
+    const coordinator = offlineCoordinatorRef.current!;
+    const saved = await coordinator.enqueueReport(payload);
+    return saved;
+  }, []);
+
+  const clearOfflineSyncNotice = useCallback(() => setOfflineSyncNotice(null), []);
+
+  const dismissSyncedOfflineReport = useCallback((localId: string) => {
+    setRecentSyncedReports((prev) => prev.filter((item) => item.localId !== localId));
+  }, []);
+
+  // Hydrate persisted offline reports and listen for browser online/offline transitions
+  useEffect(() => {
+    const coordinator = offlineCoordinatorRef.current;
+    if (!coordinator) return;
+
+    void coordinator.recoverInterruptedItems();
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      void syncOfflineReports();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [syncOfflineReports]);
+
+  // Trigger auto-sync if device comes up online with pending reports after auth hydration
+  useEffect(() => {
+    if (!isOnline || isHydratingAuth || isSyncingOfflineReports) return;
+    if (apiConfig.mode === 'live_flask' && !user) return;
+    if (offlineReports.some((item) => item.syncStatus === 'pending')) {
+      void syncOfflineReports();
+    }
+  }, [
+    apiConfig.mode,
+    isHydratingAuth,
+    isOnline,
+    isSyncingOfflineReports,
+    offlineReports,
+    syncOfflineReports,
+    user,
+  ]);
+
   return (
     <AppContext.Provider
       value={{
@@ -955,6 +1116,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         reviewResourceRequest,
         markNotificationRead,
         markAllNotificationsRead,
+        isOnline,
+        offlineReports,
+        recentSyncedReports,
+        pendingOfflineCount: offlineReports.length,
+        isSyncingOfflineReports,
+        offlineSyncNotice,
+        clearOfflineSyncNotice,
+        dismissSyncedOfflineReport,
+        queueOfflineIncident,
+        syncOfflineReports,
+        retryOfflineIncident,
       }}
     >
       {children}
